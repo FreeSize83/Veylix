@@ -191,23 +191,33 @@ namespace Veylix
             }
         }
 
-        // Папка внутри распакованного архива, где лежит bin\winws.exe
+        // Папка внутри распакованного архива, где лежит движок: bin\winws.exe или bin\winws2.exe (Flowseal 2.x)
         public static string FindPackageRoot(string dir)
         {
-            if (File.Exists(Path.Combine(dir, "bin", "winws.exe"))) return dir;
+            if (Engine.FindExe(dir) != null) return dir;
             foreach (string sub in Directory.GetDirectories(dir))
-                if (File.Exists(Path.Combine(sub, "bin", "winws.exe"))) return sub;
+                if (Engine.FindExe(sub) != null) return sub;
             return null;
         }
 
         public static string ValidatePackage(string root)
         {
-            if (root == null) return "в архиве не найден bin\\winws.exe";
-            string[] need = { "bin\\winws.exe", "bin\\WinDivert.dll", "bin\\WinDivert64.sys", "service.bat" };
+            if (root == null) return "в архиве не найден bin\\winws.exe или bin\\winws2.exe";
+            string[] need = { "bin\\WinDivert.dll", "bin\\WinDivert64.sys", "service.bat" };
             foreach (string n in need)
                 if (!File.Exists(Path.Combine(root, n))) return "в архиве нет файла " + n;
             if (Directory.GetFiles(root, "general*.bat").Length == 0) return "в архиве нет ни одной стратегии general*.bat";
             if (!Directory.Exists(Path.Combine(root, "lists"))) return "в архиве нет папки lists";
+            // стратегии должны запускать движок, который есть в архиве, — иначе обход после обновления не включится
+            string exe = Path.GetFileName(Engine.FindExe(root));
+            if (exe == "winws2.exe" && !Directory.Exists(Path.Combine(root, "lua"))) return "в архиве нет папки lua";
+            Engine e = new Engine(root);
+            foreach (Strategy s in e.LoadStrategies())
+            {
+                string name;
+                if (e.BuildArgs(s, out name) == null || !File.Exists(Path.Combine(e.Bin, name)))
+                    return "Veylix не понимает формат стратегии " + Path.GetFileName(s.BatPath);
+            }
             return null;
         }
 
@@ -229,6 +239,8 @@ namespace Veylix
             Directory.CreateDirectory(ut);
             string game = Path.Combine(uf, "game_filter.enabled");
             if (File.Exists(game)) File.Copy(game, Path.Combine(ut, "game_filter.enabled"), true);
+            string ws = Path.Combine(uf, "youtube_ws.enabled");
+            if (File.Exists(ws)) File.Copy(ws, Path.Combine(ut, "youtube_ws.enabled"), true);
             // флаг проверки обновлений — как выбрал пользователь
             string cu = "check_updates.enabled";
             if (File.Exists(Path.Combine(uf, cu))) File.Copy(Path.Combine(uf, cu), Path.Combine(ut, cu), true);

@@ -74,12 +74,26 @@ namespace Veylix
 
         // ---------- расположение файлов zapret ----------
 
+        // Flowseal 1.x запускает winws.exe, с версии 2.0.0 — winws2.exe (движок zapret2 и папка lua)
+        static readonly string[] EngineNames = { "winws2", "winws" };
+
+        // Полный путь к движку в папке zapret или null, если его там нет
+        public static string FindExe(string root)
+        {
+            foreach (string n in EngineNames)
+            {
+                string f = Path.Combine(root, "bin", n + ".exe");
+                if (File.Exists(f)) return f;
+            }
+            return null;
+        }
+
         public static string Locate()
         {
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             string a = Path.Combine(exeDir, "zapret");
-            if (File.Exists(Path.Combine(a, "bin", "winws.exe"))) return a;
-            if (File.Exists(Path.Combine(exeDir, "bin", "winws.exe"))) return exeDir;
+            if (FindExe(a) != null) return a;
+            if (FindExe(exeDir) != null) return exeDir;
             return ExtractEmbedded();
         }
 
@@ -92,8 +106,7 @@ namespace Veylix
         {
             string target = EmbeddedTarget;
             string marker = Path.Combine(target, ".version");
-            string exe = Path.Combine(target, "bin", "winws.exe");
-            if (File.Exists(exe))
+            if (FindExe(target) != null)
             {
                 if (File.Exists(marker) && File.ReadAllText(marker).Trim() == DataVersion)
                     return target;
@@ -129,7 +142,7 @@ namespace Veylix
                     }
                 }
             }
-            if (!File.Exists(exe))
+            if (FindExe(target) == null)
                 throw new InvalidOperationException("Не удалось распаковать bin\\winws.exe (вероятно, файл заблокирован антивирусом или запущен).");
             // маркер пишем только при полной распаковке, иначе попробуем ещё раз при следующем запуске
             if (failed.Count == 0) File.WriteAllText(marker, DataVersion);
@@ -218,9 +231,17 @@ namespace Veylix
             return Regex.Replace(s, Regex.Escape(key), delegate(Match m) { return val; }, RegexOptions.IgnoreCase);
         }
 
-        // Берём из .bat всё, что идёт после winws.exe" — так же делает и сам service.bat
+        // Берём из .bat всё, что идёт после winws.exe" или winws2.exe" — так же делает и сам service.bat
         public string BuildArgs(Strategy s)
         {
+            string exe;
+            return BuildArgs(s, out exe);
+        }
+
+        // exeName — какой движок запускает стратегия (winws.exe или winws2.exe)
+        public string BuildArgs(Strategy s, out string exeName)
+        {
+            exeName = null;
             string[] lines = File.ReadAllLines(s.BatPath, Encoding.UTF8);
             StringBuilder sb = new StringBuilder();
             bool found = false;
@@ -230,11 +251,14 @@ namespace Veylix
                 if (!found)
                 {
                     if (!line.StartsWith("start ", StringComparison.OrdinalIgnoreCase)) continue;
-                    int k = line.IndexOf("winws.exe\"", StringComparison.OrdinalIgnoreCase);
-                    if (k < 0) continue;
+                    Match m = Regex.Match(line, "(winws2?\\.exe)\"", RegexOptions.IgnoreCase);
+                    if (!m.Success) continue;
                     found = true;
-                    line = line.Substring(k + 10).Trim();
+                    exeName = m.Groups[1].Value.ToLowerInvariant();
+                    line = line.Substring(m.Index + m.Length).Trim();
                 }
+                // в 2.x между параметрами стоят пустые строки: после «^» они команду не заканчивают
+                else if (line.Length == 0) continue;
                 bool cont = line.EndsWith("^");
                 if (cont) line = line.Substring(0, line.Length - 1).Trim();
                 if (line.Length > 0)
@@ -247,12 +271,57 @@ namespace Veylix
             if (!found) return null;
 
             string args = sb.ToString();
+            if (args.IndexOf("%YoutubeWS", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string options, profile;
+                LoadYoutubeWs(out options, out profile);
+                args = Sub(args, "%YoutubeWSOptions%", options);
+                args = Sub(args, "%YoutubeWSProfile%", profile);
+            }
             args = Sub(args, "%BIN%", Bin + "\\");
+            args = Sub(args, "%LUA%", Path.Combine(Root, "lua") + "\\");
             args = Sub(args, "%LISTS%", Lists + "\\");
             args = Sub(args, "%GameFilterTCP%", GameTcp);
             args = Sub(args, "%GameFilterUDP%", GameUdp);
             args = Sub(args, "%GameFilter%", GameTcp);
-            return args;
+            // незнакомую переменную cmd заменил бы пустой строкой — движку она в таком виде не нужна
+            args = Regex.Replace(args, "%[A-Za-z_][A-Za-z0-9_]*%", "");
+            return args.Trim();
+        }
+
+        // Режим «YouTube WS» из Flowseal 2.x. Параметры берём из service.bat установленной версии, а не храним у себя:
+        // они меняются вместе со скриптами в папке lua. Не удалось разобрать — режим считается выключенным.
+        void LoadYoutubeWs(out string options, out string profile)
+        {
+            options = ""; profile = "";
+            try
+            {
+                string bat = File.ReadAllText(Path.Combine(Root, "service.bat"), Encoding.UTF8);
+                string mode = null;
+                string flag = Path.Combine(Utils, "youtube_ws.enabled");
+                if (File.Exists(flag))
+                {
+                    Match fm = Regex.Match(File.ReadAllText(flag), @"^\s*mode=([a-z][a-z0-9\-]*)\s*$", RegexOptions.IgnoreCase | RegexOptions.Multiline);
+                    if (fm.Success) mode = fm.Groups[1].Value;
+                }
+                else
+                {
+                    Match dm = Regex.Match(bat, "if not exist \"%YoutubeWSFile%\" set \"YoutubeWSRequestedMode=([^\"\r\n]+)\"", RegexOptions.IgnoreCase);
+                    if (dm.Success) mode = dm.Groups[1].Value;
+                }
+                if (mode == null || mode.Equals("disabled", StringComparison.OrdinalIgnoreCase)) return;
+
+                // call :youtube_ws_mode <режим> "<действия>" "<доп. параметр>"
+                Match a = Regex.Match(bat, "^[ \\t]*call :youtube_ws_mode " + Regex.Escape(mode) + "[ \\t]+\"([^\"\r\n]*)\"(?:[ \\t]+\"([^\"\r\n]*)\")?",
+                    RegexOptions.IgnoreCase | RegexOptions.Multiline);
+                // set "Имя=значение": кавычки есть и внутри значения, поэтому берём всё до последней в строке
+                Match o = Regex.Match(bat, "^[ \\t]*set \"YoutubeWSOptions=([^\r\n]+)\"", RegexOptions.IgnoreCase | RegexOptions.Multiline);
+                Match p = Regex.Match(bat, "^[ \\t]*set \"YoutubeWSProfile=([^\r\n]+)\"", RegexOptions.IgnoreCase | RegexOptions.Multiline);
+                if (!a.Success || !o.Success || !p.Success) return;
+                options = (o.Groups[1].Value + " " + a.Groups[2].Value).Trim();
+                profile = Sub(p.Groups[1].Value, "%YoutubeWSActions%", a.Groups[1].Value).Trim();
+            }
+            catch { options = ""; profile = ""; }
         }
 
         // ---------- запуск / остановка ----------
@@ -292,6 +361,14 @@ namespace Veylix
             }
         }
 
+        // Все процессы обхода: старый winws.exe и winws2.exe из Flowseal 2.x
+        static List<Process> EngineProcesses()
+        {
+            List<Process> r = new List<Process>();
+            foreach (string n in EngineNames) r.AddRange(Process.GetProcessesByName(n));
+            return r;
+        }
+
         // PID чужих winws.exe (из .bat, службы zapret или другой копии лаунчера)
         public List<int> ExternalPids()
         {
@@ -299,7 +376,7 @@ namespace Veylix
             int own = ProcessId;
             try
             {
-                foreach (Process x in Process.GetProcessesByName("winws"))
+                foreach (Process x in EngineProcesses())
                 {
                     using (x)
                     {
@@ -339,14 +416,15 @@ namespace Veylix
                 try
                 {
                     EnsureUserLists();
-                    string args = BuildArgs(s);
+                    string exeName;
+                    string args = BuildArgs(s, out exeName);
                     if (args == null)
                     {
                         L("err", "Не удалось найти строку запуска winws.exe в " + Path.GetFileName(s.BatPath));
                         return false;
                     }
 
-                    string exe = Path.Combine(Bin, "winws.exe");
+                    string exe = Path.Combine(Bin, exeName);
                     if (!File.Exists(exe))
                     {
                         L("err", "Не найден " + exe + " (антивирус мог удалить файл).");
@@ -451,7 +529,7 @@ namespace Veylix
             List<int> killed = new List<int>();
             try
             {
-                foreach (Process x in Process.GetProcessesByName("winws"))
+                foreach (Process x in EngineProcesses())
                 {
                     using (x)
                     {

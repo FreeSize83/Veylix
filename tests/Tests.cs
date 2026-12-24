@@ -50,6 +50,7 @@ namespace Veylix.Tests
                 Run("Разбор релиза GitHub", TestReleaseParse);
                 Run("Безопасная распаковка", TestSafePaths);
                 Run("Установка обновления и откат", TestInstall);
+                Run("Flowseal 2.x: winws2", TestFlowseal2);
                 Run("Очистка журнала", TestSanitize);
                 Run("Стратегии и аргументы winws", TestEngine);
                 Run("Автозапуск: задание Планировщика", TestAutorun);
@@ -368,6 +369,120 @@ namespace Veylix.Tests
             err = Updater.Rollback(root, noop);
             Eq(null, err, "откат без ошибок");
             Eq("old", File.ReadAllText(Path.Combine(root, "bin", "winws.exe")), "после отката — прежняя версия");
+        }
+
+        static Dictionary<string, string> Package2(string ver)
+        {
+            string top = "zapret-discord-youtube-" + ver + "/";
+            Dictionary<string, string> f = Package(ver);
+            f.Remove(top + "bin/winws.exe");
+            f[top + "bin/winws2.exe"] = "fake-winws2 " + ver;
+            f[top + "lua/zapret-lib.lua"] = "-- lib";
+            // пустые строки после «^» — как в настоящих стратегиях 2.0.0
+            f[top + "general.bat"] =
+                "set \"LUA=%~dp0lua\\\"\r\n" +
+                "start \"zapret: %~n0\" /min \"%BIN%winws2.exe\" --wf-tcp-out=80,443,%GameFilterTCP% %YoutubeWSOptions% ^\r\n\r\n" +
+                "--lua-init=@\"%LUA%zapret-lib.lua\" ^\r\n\r\n" +
+                "%YoutubeWSProfile% ^\r\n--name=\"Domain TLS\" ^\r\n--hostlist=\"%LISTS%list-general.txt\" %Unknown% ^\r\n--new ^\r\n\r\n--name=\"last\"\r\n";
+            f[top + "service.bat"] =
+                "set \"LOCAL_VERSION=" + ver + "\"\r\n" +
+                "if not exist \"%YoutubeWSFile%\" set \"YoutubeWSRequestedMode=ws-disorder\"\r\n" +
+                "call :youtube_ws_mode disabled\r\n" +
+                "call :youtube_ws_mode ws-fake \"--act=fake\" \"--blob=gz:0x00\"\r\n" +
+                "call :youtube_ws_mode ws-disorder \"--act=disorder\"\r\n" +
+                "call :youtube_ws_mode ws-disorder2 \"--act=disorder2\"\r\n" +
+                "set \"YoutubeWSOptions=--wf-tcp-empty=1 --lua-init=@\"..\\lua\\wssize-retry.lua\"\"\r\n" +
+                "if defined YoutubeWSExtra set \"YoutubeWSOptions=%YoutubeWSOptions% %YoutubeWSExtra%\"\r\n" +
+                "set \"YoutubeWSProfile=--name=GooglevideoWS %YoutubeWSActions% --new\"\r\n";
+            return f;
+        }
+
+        // Flowseal 2.0.0 заменил bin\winws.exe на bin\winws2.exe: раньше установка отклонялась
+        static void TestFlowseal2()
+        {
+            string root = Path.Combine(tmp, "inst2", "zapret");
+            Directory.CreateDirectory(Path.Combine(root, "bin"));
+            Directory.CreateDirectory(Path.Combine(root, "utils"));
+            File.WriteAllText(Path.Combine(root, "bin", "winws.exe"), "old");
+            Action<string> quiet = delegate(string m) { };
+            Action noop = delegate { };
+
+            Dictionary<string, string> noLua = Package2("2.0.0");
+            noLua.Remove("zapret-discord-youtube-2.0.0/lua/zapret-lib.lua");
+            string bz = MakeZip("nolua.zip", noLua);
+            string err = Updater.InstallFromZip(bz, Updater.Sha256File(bz), "2.0.0", root, quiet, noop);
+            Check(err != null && err.Contains("lua"), "архив 2.x без папки lua отклонён: " + err);
+
+            Dictionary<string, string> odd = Package2("2.0.0");
+            odd["zapret-discord-youtube-2.0.0/general.bat"] = "start \"zapret\" \"%BIN%winws3.exe\" --x";
+            string oz = MakeZip("odd.zip", odd);
+            err = Updater.InstallFromZip(oz, Updater.Sha256File(oz), "2.0.0", root, quiet, noop);
+            Check(err != null && err.Contains("general.bat"), "непонятный формат стратегий отклонён: " + err);
+            Eq("old", File.ReadAllText(Path.Combine(root, "bin", "winws.exe")), "после отказов файлы не тронуты");
+
+            string zip = MakeZip("v2.zip", Package2("2.0.0"));
+            err = Updater.InstallFromZip(zip, Updater.Sha256File(zip), "2.0.0", root, quiet, noop);
+            Eq(null, err, "Flowseal 2.0.0 устанавливается");
+            Eq(Path.Combine(root, "bin", "winws2.exe"), Engine.FindExe(root), "найден winws2.exe");
+
+            Engine e = new Engine(root);
+            Strategy s = e.LoadStrategies()[0];
+            string exe;
+            string args = e.BuildArgs(s, out exe);
+            Eq("winws2.exe", exe, "стратегия запускает winws2.exe");
+            Eq("--wf-tcp-out=80,443,12 --wf-tcp-empty=1 --lua-init=@\"..\\lua\\wssize-retry.lua\" " +
+               "--lua-init=@\"" + root + "\\lua\\zapret-lib.lua\" --name=GooglevideoWS --act=disorder --new " +
+               "--name=\"Domain TLS\" --hostlist=\"" + root + "\\lists\\list-general.txt\"  --new --name=\"last\"", args, "аргументы 2.x собраны целиком");
+
+            string flag = Path.Combine(root, "utils", "youtube_ws.enabled");
+            File.WriteAllText(flag, "mode=ws-fake\r\n");
+            args = e.BuildArgs(s);
+            Check(args.Contains("--blob=gz:0x00") && args.Contains("--act=fake --new"), "YouTube WS: выбранный режим и доп. параметр");
+            File.WriteAllText(flag, "mode=disabled\r\n");
+            args = e.BuildArgs(s);
+            Check(!args.Contains("GooglevideoWS") && !args.Contains("wssize") && !args.Contains("%"), "YouTube WS: выключен");
+
+            zip = MakeZip("v21.zip", Package2("2.0.1"));
+            System.Threading.Thread.Sleep(1100);
+            Eq(null, Updater.InstallFromZip(zip, Updater.Sha256File(zip), "2.0.1", root, quiet, noop), "2.0.0 → 2.0.1");
+            Eq("mode=disabled\r\n", File.ReadAllText(flag), "режим YouTube WS перенесён");
+
+            // установленный 2.x не затирается встроенной версией при следующем запуске
+            string target = Engine.EmbeddedTarget;
+            if (Directory.Exists(target)) Directory.Delete(target, true);
+            Directory.CreateDirectory(Path.Combine(target, "bin"));
+            File.WriteAllText(Path.Combine(target, "bin", "winws2.exe"), "v2");
+            File.WriteAllText(Path.Combine(target, Engine.UpdatedMarker), "2.0.0");
+            Engine.Locate();
+            Check(!File.Exists(Path.Combine(target, "bin", "winws.exe")), "установленный Flowseal 2.x не перезаписан встроенным");
+            Directory.Delete(target, true);
+        }
+
+        // Настоящие стратегии проверяет сам движок: winws2 --dry-run разбирает параметры и файлы, не трогая сеть
+        static void CheckRealStrategies(string root)
+        {
+            Engine e = new Engine(root);
+            e.EnsureUserLists();
+            foreach (Strategy s in e.LoadStrategies())
+            {
+                string exe;
+                string args = e.BuildArgs(s, out exe);
+                Check(args != null && !args.Contains("%"), s.Display + ": аргументы собраны");
+                if (args == null) continue;
+                System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo(Path.Combine(e.Bin, exe), "--dry-run " + args);
+                psi.WorkingDirectory = e.Bin;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
+                {
+                    System.Threading.Tasks.Task<string> er = p.StandardError.ReadToEndAsync();
+                    string o = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit();
+                    Check(p.ExitCode == 0, s.Display + ": " + exe + " принимает параметры (код " + p.ExitCode + ") " + (p.ExitCode == 0 ? "" : o + er.Result));
+                }
+            }
         }
 
         static void TestSanitize()
@@ -1665,7 +1780,8 @@ namespace Veylix.Tests
             string err = Updater.Install(r, root, delegate(string m) { steps.Add(m); }, delegate { });
             Console.WriteLine("    Шаги: " + string.Join(" | ", steps));
             Eq(null, err, "официальный релиз установлен");
-            Check(File.Exists(Path.Combine(root, "bin", "winws.exe")), "winws.exe на месте");
+            Check(Engine.FindExe(root) != null, "движок на месте");
+            CheckRealStrategies(root);
             Eq("keep.example", File.ReadAllText(Path.Combine(root, "lists", "list-general-user.txt")), "список пользователя перенесён");
             Eq(r.Version, new Engine(root).InstalledVersion(), "service.bat новой версии");
             Check(new Engine(root).LoadStrategies().Count > 0, "стратегии новой версии читаются");

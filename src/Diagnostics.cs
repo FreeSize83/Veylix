@@ -42,7 +42,8 @@ namespace Veylix
             string ver = engine.InstalledVersion();
             r.Add(new DiagItem(G2, ver != null ? "ok" : "warn", "Версия Flowseal", ver ?? "не определена", ver == null ? "Не найден service.bat с номером версии." : null));
             r.Add(new DiagItem(G2, "info", "Файлы обхода", engine.Root, engine.IsEmbeddedRoot ? "встроенный комплект" : "внешняя папка рядом с exe"));
-            string[] files = { "bin\\winws.exe", "bin\\WinDivert.dll", "bin\\WinDivert64.sys", "bin\\cygwin1.dll" };
+            string engineExe = Engine.FindExe(engine.Root);
+            string[] files = { "bin\\" + (engineExe != null ? Path.GetFileName(engineExe) : "winws.exe"), "bin\\WinDivert.dll", "bin\\WinDivert64.sys", "bin\\cygwin1.dll" };
             List<string> missing = new List<string>();
             foreach (string f in files) if (!File.Exists(Path.Combine(engine.Root, f))) missing.Add(f);
             r.Add(new DiagItem(G2, missing.Count == 0 ? "ok" : "err", "Исполняемые файлы",
